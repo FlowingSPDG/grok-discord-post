@@ -3,139 +3,105 @@ package webhook
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
-	"math"
+	"log/slog"
 	"net/http"
-	"net/url"
-	"strconv"
-	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/disgoorg/disgo/rest"
+	"github.com/disgoorg/disgo/webhook"
 )
 
 const (
-	defaultTimeout      = 30 * time.Second
-	defaultMax429       = 3
-	defaultMax5xx       = 3
-	defaultMaxRetryWait = 30 * time.Second
-	userAgent           = "grok-discord-post (+https://github.com/FlowingSPDG/grok-discord-post)"
+	defaultTimeout    = 30 * time.Second
+	defaultMax5xx     = 3
+	discordAPIVersion = "10"
 )
 
-// Result is the part of a wait=true response that is safe to print.
-type Result struct {
-	ID        string
-	ChannelID string
-}
-
-// Sender posts an already-encoded JSON body. A nil client uses a 30s timeout
-// and does not follow redirects.
+// Sender posts a prepared message with disgo's webhook client.
+// disgo retries HTTP 429. This sender retries network errors and HTTP 5xx,
+// which disgo returns immediately.
 type Sender struct {
-	Client        *http.Client
+	// APIURL overrides the Discord API origin. Tests point it at httptest.
+	APIURL        string
+	HTTPClient    *http.Client
 	Sleep         func(time.Duration)
 	Backoff       func(retry int) time.Duration
-	Max429Retries int
 	Max5xxRetries int
-	MaxRetryAfter time.Duration
+	Max429Retries int
 }
 
-// NewSender returns a sender with production retry defaults.
+// NewSender returns a sender with production timeouts and retry bounds.
 func NewSender() *Sender {
-	return &Sender{Client: defaultHTTPClient()}
+	return &Sender{}
 }
 
-func defaultHTTPClient() *http.Client {
-	return &http.Client{
-		Timeout: defaultTimeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-}
-
-// Send posts body to the webhook with wait=true. HTTP 429 waits for retry_after,
-// bounded by Max429Retries and MaxRetryAfter. Transient 5xx responses and
-// network errors are retried with backoff. Other 4xx responses are not retried.
-func (s *Sender) Send(ctx context.Context, webhookURL string, body []byte) (Result, error) {
+// Send posts msg with wait=true. The returned id is the created message id.
+func (s *Sender) Send(ctx context.Context, webhookURL string, msg Message) (string, error) {
 	if s == nil {
 		s = NewSender()
 	}
-	endpoint, err := withWait(webhookURL)
+	endpoint, err := parseEndpoint(webhookURL)
 	if err != nil {
-		return Result{}, transportf(webhookURL, "", "parse webhook URL: %v", err)
+		return "", err
 	}
-	client := s.Client
-	if client == nil {
-		client = defaultHTTPClient()
-	}
+	client := s.client(endpoint)
+	defer client.Close(ctx)
 
-	attempt5xx := 0
-	attempt429 := 0
+	attempt := 0
 	for {
 		if err := ctx.Err(); err != nil {
-			return Result{}, transportf(webhookURL, endpoint, "%v", err)
+			return "", transportf(webhookURL, endpoint.token, "%v", err)
 		}
-		status, respBody, hdr, reqErr := s.post(ctx, client, endpoint, body)
-		if reqErr != nil && status == 0 {
-			attempt5xx++
-			if attempt5xx > s.max5xx() {
-				return Result{}, transportf(webhookURL, endpoint, "after %d retries: %v", s.max5xx(), reqErr)
+		created, err := client.CreateMessage(msg, rest.CreateWebhookMessageParams{
+			Wait:     true,
+			ThreadID: endpoint.thread,
+		})
+		if err == nil {
+			if created == nil {
+				return "", nil
 			}
-			if err := s.wait(ctx, s.backoff(attempt5xx)); err != nil {
-				return Result{}, err
-			}
-			continue
+			return created.ID.String(), nil
 		}
-		if status >= 200 && status < 300 {
-			return parseResult(respBody), nil
+		if !retryable(err) || attempt >= s.max5xx() {
+			return "", classify(err, webhookURL, endpoint.token)
 		}
-		if status == http.StatusTooManyRequests {
-			attempt429++
-			delay, delayErr := retryDelay(respBody, hdr, s.maxRetryAfter())
-			if delayErr != nil {
-				return Result{}, transportf(webhookURL, endpoint, "HTTP 429: %v", delayErr)
-			}
-			if attempt429 > s.max429() {
-				return Result{}, transportf(webhookURL, endpoint, "HTTP 429 after %d retries: %s", s.max429(), oneLine(respBody, webhookURL))
-			}
-			if err := s.wait(ctx, delay); err != nil {
-				return Result{}, err
-			}
-			continue
+		attempt++
+		if err := s.wait(ctx, s.backoff(attempt)); err != nil {
+			return "", err
 		}
-		if status >= 500 || status == http.StatusRequestTimeout {
-			attempt5xx++
-			if attempt5xx > s.max5xx() {
-				return Result{}, transportf(webhookURL, endpoint, "HTTP %d after %d retries: %s", status, s.max5xx(), oneLine(respBody, webhookURL))
-			}
-			if err := s.wait(ctx, s.backoff(attempt5xx)); err != nil {
-				return Result{}, err
-			}
-			continue
-		}
-		return Result{}, fmt.Errorf("%w: HTTP %d: %s", ErrRejected, status, oneLine(respBody, webhookURL))
 	}
 }
 
-func (s *Sender) post(ctx context.Context, client *http.Client, endpoint string, body []byte) (int, []byte, http.Header, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
-		return 0, nil, nil, err
+func (s *Sender) client(endpoint webhookEndpoint) *webhook.Client {
+	silent := slog.New(slog.DiscardHandler)
+	httpClient := s.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{
+			Timeout: defaultTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", userAgent)
-	resp, err := client.Do(req)
-	if err != nil {
-		return 0, nil, nil, err
+	opts := []rest.ClientConfigOpt{
+		rest.WithLogger(silent),
+		rest.WithHTTPClient(httpClient),
+		rest.WithRateLimiterConfigOpts(
+			rest.WithRateLimiterLogger(silent),
+			rest.WithMaxRetries(s.max429()),
+		),
 	}
-	defer resp.Body.Close()
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return resp.StatusCode, respBody, resp.Header.Clone(), err
+	if s.APIURL != "" {
+		opts = append(opts, rest.WithURL(s.APIURL+"/api/v"+discordAPIVersion))
 	}
-	return resp.StatusCode, respBody, resp.Header.Clone(), nil
+	return webhook.New(endpoint.id, endpoint.token,
+		webhook.WithLogger(silent),
+		webhook.WithDefaultAllowedMentions(emptyMentions()),
+		webhook.WithRestClientConfigOpts(opts...),
+	)
 }
 
 func (s *Sender) wait(ctx context.Context, d time.Duration) error {
@@ -159,13 +125,6 @@ func (s *Sender) wait(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func (s *Sender) max429() int {
-	if s == nil || s.Max429Retries <= 0 {
-		return defaultMax429
-	}
-	return s.Max429Retries
-}
-
 func (s *Sender) max5xx() int {
 	if s == nil || s.Max5xxRetries <= 0 {
 		return defaultMax5xx
@@ -173,11 +132,11 @@ func (s *Sender) max5xx() int {
 	return s.Max5xxRetries
 }
 
-func (s *Sender) maxRetryAfter() time.Duration {
-	if s == nil || s.MaxRetryAfter <= 0 {
-		return defaultMaxRetryWait
+func (s *Sender) max429() int {
+	if s == nil || s.Max429Retries <= 0 {
+		return 3
 	}
-	return s.MaxRetryAfter
+	return s.Max429Retries
 }
 
 func (s *Sender) backoff(retry int) time.Duration {
@@ -201,82 +160,44 @@ func defaultBackoff(retry int) time.Duration {
 	return d
 }
 
-func withWait(raw string) (string, error) {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil {
-		return "", err
+func retryable(err error) bool {
+	var restErr *rest.Error
+	if !errors.As(err, &restErr) {
+		return true
 	}
-	q := u.Query()
-	q.Set("wait", "true")
-	u.RawQuery = q.Encode()
-	return u.String(), nil
+	if restErr.Response == nil {
+		return false
+	}
+	code := restErr.Response.StatusCode
+	return code >= 500 || code == http.StatusRequestTimeout
 }
 
-func parseResult(body []byte) Result {
-	var msg struct {
-		ID        string `json:"id"`
-		ChannelID string `json:"channel_id"`
-	}
-	if err := json.Unmarshal(body, &msg); err != nil {
-		return Result{}
-	}
-	return Result{ID: msg.ID, ChannelID: msg.ChannelID}
-}
-
-// retryDelay reads Discord's retry_after (seconds) from the JSON body, then
-// the Retry-After and X-RateLimit-Reset-After headers. A delay above cap is an error.
-func retryDelay(body []byte, hdr http.Header, cap time.Duration) (time.Duration, error) {
-	seconds, ok := retryAfterSeconds(body, hdr)
-	if !ok {
-		seconds = 1
-	}
-	if math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds < 0 {
-		seconds = 1
-	}
-	if seconds > cap.Seconds() {
-		return 0, fmt.Errorf("retry_after %.3fs exceeds cap %s", seconds, cap)
-	}
-	d := time.Duration(seconds * float64(time.Second))
-	if d <= 0 {
-		// Discord documents retry_after 0 as "retry after a short delay".
-		d = 250 * time.Millisecond
-	}
-	return d, nil
-}
-
-func retryAfterSeconds(body []byte, hdr http.Header) (float64, bool) {
-	var parsed struct {
-		RetryAfter *float64 `json:"retry_after"`
-	}
-	if json.Unmarshal(body, &parsed) == nil && parsed.RetryAfter != nil {
-		return *parsed.RetryAfter, true
-	}
-	for _, key := range []string{"Retry-After", "X-RateLimit-Reset-After"} {
-		v := hdr.Get(key)
-		if v == "" {
-			continue
+func classify(err error, webhookURL, token string) error {
+	var restErr *rest.Error
+	if errors.As(err, &restErr) && restErr.Response != nil {
+		code := restErr.Response.StatusCode
+		body := oneLine(restErr.RsBody, webhookURL, token)
+		if code == http.StatusTooManyRequests {
+			return fmt.Errorf("%w: HTTP 429: %s", ErrTransport, body)
 		}
-		f, err := strconv.ParseFloat(v, 64)
-		if err == nil {
-			return f, true
+		if code >= 500 || code == http.StatusRequestTimeout {
+			return fmt.Errorf("%w: HTTP %d: %s", ErrTransport, code, body)
+		}
+		if code >= 400 {
+			return fmt.Errorf("%w: HTTP %d: %s", ErrRejected, code, body)
 		}
 	}
-	return 0, false
+	return transportf(webhookURL, token, "%v", err)
 }
 
-func transportf(webhookURL, endpoint, format string, args ...any) error {
-	msg := fmt.Sprintf(format, args...)
-	if endpoint != "" {
-		msg = strings.ReplaceAll(msg, endpoint, redactedWebhook)
-	}
-	return fmt.Errorf("%w: %s", ErrTransport, scrub(msg, webhookURL))
+func transportf(webhookURL, token, format string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrTransport, redact(fmt.Sprintf(format, args...), webhookURL, token))
 }
 
-func oneLine(body []byte, webhookURL string) string {
-	s := scrub(string(bytes.Join(bytes.Fields(body), []byte(" "))), webhookURL)
+func oneLine(body []byte, webhookURL, token string) string {
+	s := redact(string(bytes.Join(bytes.Fields(body), []byte(" "))), webhookURL, token)
 	if utf8.RuneCountInString(s) <= 300 {
 		return s
 	}
-	rs := []rune(s)
-	return string(rs[:300]) + "..."
+	return string([]rune(s)[:300]) + "..."
 }

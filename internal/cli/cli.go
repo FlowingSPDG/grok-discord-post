@@ -90,11 +90,11 @@ Usage:
 		}
 	}
 
-	body, err := webhook.Marshal(msg, *dry)
-	if err != nil {
-		return fail(stderr, err)
-	}
 	if *dry {
+		body, err := webhook.Marshal(msg, true)
+		if err != nil {
+			return fail(stderr, err)
+		}
 		if _, err := stdout.Write(body); err != nil {
 			return fail(stderr, fmt.Errorf("%w: write stdout: %v", webhook.ErrTransport, err))
 		}
@@ -103,12 +103,12 @@ Usage:
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	result, err := webhook.NewSender().Send(ctx, rawURL, body)
+	id, err := webhook.NewSender().Send(ctx, rawURL, *msg)
 	if err != nil {
 		return fail(stderr, err)
 	}
-	if messageIDPattern.MatchString(result.ID) {
-		fmt.Fprintf(stdout, "posted %s\n", result.ID)
+	if messageIDPattern.MatchString(id) {
+		fmt.Fprintf(stdout, "posted %s\n", id)
 	} else {
 		fmt.Fprintln(stdout, "posted")
 	}

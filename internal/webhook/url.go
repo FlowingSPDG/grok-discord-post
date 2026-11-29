@@ -5,6 +5,8 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+
+	"github.com/disgoorg/snowflake/v2"
 )
 
 // EnvWebhookURL is the only accepted source of the webhook URL.
@@ -78,6 +80,47 @@ func webhookPath(path string) (id, token string, ok bool) {
 	default:
 		return "", "", false
 	}
+}
+
+type webhookEndpoint struct {
+	id     snowflake.ID
+	token  string
+	thread snowflake.ID
+}
+
+func parseEndpoint(raw string) (webhookEndpoint, error) {
+	if err := ValidateURL(raw); err != nil {
+		return webhookEndpoint{}, err
+	}
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return webhookEndpoint{}, fmt.Errorf("%w: %s is not a Discord webhook URL", ErrConfig, EnvWebhookURL)
+	}
+	idText, token, ok := webhookPath(u.EscapedPath())
+	if !ok {
+		return webhookEndpoint{}, fmt.Errorf("%w: %s is not a Discord webhook URL", ErrConfig, EnvWebhookURL)
+	}
+	id, err := snowflake.Parse(idText)
+	if err != nil {
+		return webhookEndpoint{}, fmt.Errorf("%w: %s is not a Discord webhook URL", ErrConfig, EnvWebhookURL)
+	}
+	var thread snowflake.ID
+	if rawThread := u.Query().Get("thread_id"); rawThread != "" {
+		thread, err = snowflake.Parse(rawThread)
+		if err != nil {
+			return webhookEndpoint{}, fmt.Errorf("%w: %s is not a Discord webhook URL", ErrConfig, EnvWebhookURL)
+		}
+	}
+	return webhookEndpoint{id: id, token: token, thread: thread}, nil
+}
+
+// redact removes the webhook URL and its token from a message.
+func redact(msg, webhookURL, token string) string {
+	msg = scrub(msg, webhookURL)
+	if len(token) >= 8 {
+		msg = strings.ReplaceAll(msg, token, "REDACTED")
+	}
+	return msg
 }
 
 // scrub removes the webhook URL and its token from a message.

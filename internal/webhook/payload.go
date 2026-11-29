@@ -1,19 +1,19 @@
-// Package webhook builds, validates, and posts Discord Execute Webhook messages.
-// Limits follow the current Discord developer documentation for message content,
-// embed objects, and allowed mentions.
 package webhook
 
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/url"
 	"strings"
-	"time"
 	"unicode"
 	"unicode/utf8"
+
+	djson "github.com/disgoorg/json/v2"
+	"github.com/disgoorg/snowflake/v2"
+
+	"github.com/disgoorg/disgo/discord"
 )
 
 const (
@@ -32,79 +32,19 @@ const (
 	maxEmbedColor       = 0xFFFFFF
 )
 
-// Sentinel errors distinguish exit conditions. Callers should use errors.Is.
-var (
-	ErrInvalid   = errors.New("invalid message")
-	ErrConfig    = errors.New("configuration error")
-	ErrRejected  = errors.New("discord rejected the message")
-	ErrTransport = errors.New("discord request failed")
-)
+// Message is disgo's Execute Webhook body. This CLI validates it before sending.
+type Message = discord.WebhookMessageCreate
 
-// Message is the JSON body of POST /webhooks/{id}/{token}.
-// Unknown fields are rejected so a typo cannot be sent to Discord.
-type Message struct {
-	Content         string           `json:"content,omitempty"`
-	Username        string           `json:"username,omitempty"`
-	AvatarURL       string           `json:"avatar_url,omitempty"`
-	TTS             bool             `json:"tts,omitempty"`
-	Embeds          []Embed          `json:"embeds,omitempty"`
-	AllowedMentions *AllowedMentions `json:"allowed_mentions,omitempty"`
-}
-
-// Embed is a rich embed. Webhook embeds are always type "rich"; type, provider,
-// video, and image dimensions are not accepted.
-type Embed struct {
-	Title       string       `json:"title,omitempty"`
-	Description string       `json:"description,omitempty"`
-	URL         string       `json:"url,omitempty"`
-	Timestamp   string       `json:"timestamp,omitempty"`
-	Color       *int         `json:"color,omitempty"`
-	Footer      *EmbedFooter `json:"footer,omitempty"`
-	Image       *EmbedMedia  `json:"image,omitempty"`
-	Thumbnail   *EmbedMedia  `json:"thumbnail,omitempty"`
-	Author      *EmbedAuthor `json:"author,omitempty"`
-	Fields      []EmbedField `json:"fields,omitempty"`
-}
-
-// EmbedFooter is the footer line of an embed.
-type EmbedFooter struct {
-	Text    string `json:"text"`
-	IconURL string `json:"icon_url,omitempty"`
-}
-
-// EmbedAuthor is the author line of an embed.
-type EmbedAuthor struct {
-	Name    string `json:"name"`
-	URL     string `json:"url,omitempty"`
-	IconURL string `json:"icon_url,omitempty"`
-}
-
-// EmbedMedia is an embed image or thumbnail. Only http(s) and attachment:// URLs are valid.
-type EmbedMedia struct {
-	URL string `json:"url"`
-}
-
-// EmbedField is one name/value row. At most 25 are allowed on an embed.
-type EmbedField struct {
-	Name   string `json:"name"`
-	Value  string `json:"value"`
-	Inline bool   `json:"inline,omitempty"`
-}
-
-// AllowedMentions controls which mentions notify people.
-// A nil Parse is normalized to an empty list, which notifies nobody.
-type AllowedMentions struct {
-	Parse       []string `json:"parse"`
-	Roles       []string `json:"roles,omitempty"`
-	Users       []string `json:"users,omitempty"`
-	RepliedUser bool     `json:"replied_user,omitempty"`
-}
-
-// Parse reads one JSON message. Unknown fields, a second JSON value, and
-// invalid JSON are errors.
+// Parse reads one JSON message. Unknown fields and a second JSON value are errors.
 func Parse(r io.Reader) (*Message, error) {
-	dec := json.NewDecoder(r)
-	dec.DisallowUnknownFields()
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	if err := rejectUnknownJSON(data); err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
 	var msg Message
 	if err := dec.Decode(&msg); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
@@ -120,8 +60,7 @@ func Parse(r io.Reader) (*Message, error) {
 }
 
 // Prepare normalizes msg in place, then checks Discord's limits.
-// Normalization is idempotent: surrounding whitespace on names and URLs is
-// removed, blank content is cleared, and omitted allowed_mentions becomes parse: [].
+// Omitted allowed_mentions becomes parse: [], so a routine post cannot ping anyone.
 func Prepare(msg *Message) error {
 	if msg == nil {
 		return fmt.Errorf("%w: message is nil", ErrInvalid)
@@ -133,22 +72,24 @@ func Prepare(msg *Message) error {
 	return nil
 }
 
-// Marshal encodes a message as JSON. HTML characters are left as-is so URLs
-// round-trip. Marshal calls normalize so allowed_mentions is always present.
+// Marshal encodes a prepared message with the same JSON library disgo sends.
 func Marshal(msg *Message, indent bool) ([]byte, error) {
 	if msg == nil {
 		return nil, fmt.Errorf("%w: message is nil", ErrInvalid)
 	}
 	normalize(msg)
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if indent {
-		enc.SetIndent("", "  ")
-	}
-	if err := enc.Encode(msg); err != nil {
+	raw, err := djson.Marshal(msg)
+	if err != nil {
 		return nil, fmt.Errorf("%w: encode payload: %v", ErrInvalid, err)
 	}
+	if !indent {
+		return append(raw, '\n'), nil
+	}
+	var buf bytes.Buffer
+	if err := json.Indent(&buf, raw, "", "  "); err != nil {
+		return nil, fmt.Errorf("%w: encode payload: %v", ErrInvalid, err)
+	}
+	buf.WriteByte('\n')
 	return buf.Bytes(), nil
 }
 
@@ -159,15 +100,14 @@ func normalize(msg *Message) {
 	msg.Username = strings.TrimSpace(msg.Username)
 	msg.AvatarURL = strings.TrimSpace(msg.AvatarURL)
 	if msg.AllowedMentions == nil {
-		msg.AllowedMentions = &AllowedMentions{}
-	}
-	if msg.AllowedMentions.Parse == nil {
-		msg.AllowedMentions.Parse = []string{}
+		mentions := emptyMentions()
+		msg.AllowedMentions = &mentions
+	} else {
+		fillMentionSlices(msg.AllowedMentions)
 	}
 	for i := range msg.Embeds {
 		e := &msg.Embeds[i]
 		e.URL = strings.TrimSpace(e.URL)
-		e.Timestamp = strings.TrimSpace(e.Timestamp)
 		if e.Author != nil {
 			e.Author.URL = strings.TrimSpace(e.Author.URL)
 			e.Author.IconURL = strings.TrimSpace(e.Author.IconURL)
@@ -184,7 +124,26 @@ func normalize(msg *Message) {
 	}
 }
 
-// runeLen counts Unicode code points. Message content is measured this way.
+func emptyMentions() discord.AllowedMentions {
+	return discord.AllowedMentions{
+		Parse: []discord.AllowedMentionType{},
+		Roles: []snowflake.ID{},
+		Users: []snowflake.ID{},
+	}
+}
+
+func fillMentionSlices(a *discord.AllowedMentions) {
+	if a.Parse == nil {
+		a.Parse = []discord.AllowedMentionType{}
+	}
+	if a.Roles == nil {
+		a.Roles = []snowflake.ID{}
+	}
+	if a.Users == nil {
+		a.Users = []snowflake.ID{}
+	}
+}
+
 func runeLen(s string) int {
 	return utf8.RuneCountInString(s)
 }
@@ -201,6 +160,9 @@ func validate(msg *Message) []string {
 		problems = append(problems, fmt.Sprintf(format, args...))
 	}
 
+	if msg.Files != nil || len(msg.Components) > 0 || len(msg.Attachments) > 0 || msg.Poll != nil || msg.ThreadName != "" || len(msg.AppliedTags) > 0 || msg.Flags != 0 {
+		add("only content, username, avatar_url, tts, embeds, and allowed_mentions are supported")
+	}
 	if msg.Content == "" && len(msg.Embeds) == 0 {
 		add("message needs content or at least one embed")
 	}
@@ -236,11 +198,18 @@ func validate(msg *Message) []string {
 	if len(msg.Embeds) > 0 && total > maxEmbedText {
 		add("embed text is %d characters; limit is %d across all embeds", total, maxEmbedText)
 	}
-	problems = append(problems, validateMentions(msg.AllowedMentions)...)
+	if msg.AllowedMentions == nil {
+		add("allowed_mentions.parse must be an array")
+	} else {
+		problems = append(problems, validateMentions(msg.AllowedMentions)...)
+	}
 	return problems
 }
 
-func validateEmbed(e *Embed, i int, add func(string, ...any)) int {
+func validateEmbed(e *discord.Embed, i int, add func(string, ...any)) int {
+	if e.Type != "" || e.Video != nil || e.Provider != nil || len(e.Components) > 0 || e.Flags != 0 {
+		add("embeds[%d] uses a field this tool does not send", i)
+	}
 	title := embedLen(e.Title)
 	desc := embedLen(e.Description)
 	if title > maxEmbedTitle {
@@ -252,10 +221,7 @@ func validateEmbed(e *Embed, i int, add func(string, ...any)) int {
 	if e.URL != "" && !isHTTPURL(e.URL) {
 		add("embeds[%d].url must be an http(s) URL", i)
 	}
-	if e.Timestamp != "" && !validTimestamp(e.Timestamp) {
-		add("embeds[%d].timestamp must be RFC3339", i)
-	}
-	if e.Color != nil && (*e.Color < 0 || *e.Color > maxEmbedColor) {
+	if e.Color < 0 || e.Color > maxEmbedColor {
 		add("embeds[%d].color must be between 0 and %d", i, maxEmbedColor)
 	}
 
@@ -326,7 +292,7 @@ func validateEmbed(e *Embed, i int, add func(string, ...any)) int {
 	return text
 }
 
-func embedHasBody(e *Embed) bool {
+func embedHasBody(e *discord.Embed) bool {
 	if embedLen(e.Title) > 0 || embedLen(e.Description) > 0 {
 		return true
 	}
@@ -348,19 +314,15 @@ func embedHasBody(e *Embed) bool {
 	return false
 }
 
-func validateMentions(a *AllowedMentions) []string {
+func validateMentions(a *discord.AllowedMentions) []string {
 	var problems []string
 	add := func(format string, args ...any) {
 		problems = append(problems, fmt.Sprintf(format, args...))
 	}
-	if a == nil || a.Parse == nil {
-		add("allowed_mentions.parse must be an array")
-		return problems
-	}
-	seen := make(map[string]bool, len(a.Parse))
+	seen := map[discord.AllowedMentionType]bool{}
 	for _, kind := range a.Parse {
 		switch kind {
-		case "users", "roles", "everyone":
+		case discord.AllowedMentionTypeUsers, discord.AllowedMentionTypeRoles, discord.AllowedMentionTypeEveryone:
 		default:
 			add("allowed_mentions.parse contains unknown type %q", kind)
 			continue
@@ -371,35 +333,130 @@ func validateMentions(a *AllowedMentions) []string {
 		}
 		seen[kind] = true
 	}
-	if seen["users"] && len(a.Users) > 0 {
+	if seen[discord.AllowedMentionTypeUsers] && len(a.Users) > 0 {
 		add("allowed_mentions lists %q in parse and also lists user ids", "users")
 	}
-	if seen["roles"] && len(a.Roles) > 0 {
+	if seen[discord.AllowedMentionTypeRoles] && len(a.Roles) > 0 {
 		add("allowed_mentions lists %q in parse and also lists role ids", "roles")
 	}
-	problems = append(problems, validateSnowflakes("users", a.Users)...)
-	problems = append(problems, validateSnowflakes("roles", a.Roles)...)
+	if len(a.Users) > maxMentionIDs {
+		add("allowed_mentions.users has %d ids; limit is %d", len(a.Users), maxMentionIDs)
+	}
+	if len(a.Roles) > maxMentionIDs {
+		add("allowed_mentions.roles has %d ids; limit is %d", len(a.Roles), maxMentionIDs)
+	}
 	return problems
 }
 
-func validateSnowflakes(field string, ids []string) []string {
-	var problems []string
-	if len(ids) > maxMentionIDs {
-		problems = append(problems, fmt.Sprintf("allowed_mentions.%s has %d ids; limit is %d", field, len(ids), maxMentionIDs))
+func rejectUnknownJSON(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
-	for i, id := range ids {
-		if !snowflakePattern.MatchString(id) {
-			problems = append(problems, fmt.Sprintf("allowed_mentions.%s[%d] is not a snowflake", field, i))
+	if err := walkMessage(v); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	return nil
+}
+
+func walkMessage(v any) error {
+	obj, ok := v.(map[string]any)
+	if !ok {
+		return fmt.Errorf("message must be a JSON object")
+	}
+	for key, value := range obj {
+		switch key {
+		case "content", "username", "avatar_url", "tts":
+		case "embeds":
+			if err := walkArray(value, "embeds", walkEmbed); err != nil {
+				return err
+			}
+		case "allowed_mentions":
+			if err := walkAllowedMentions(value); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("unknown field %q", key)
 		}
 	}
-	return problems
+	return nil
 }
 
-func validTimestamp(s string) bool {
-	// Discord documents an ISO8601 timestamp. RFC3339Nano accepts a zone offset
-	// and an optional fractional second, which covers those values.
-	_, err := time.Parse(time.RFC3339Nano, s)
-	return err == nil
+func walkEmbed(v any) error {
+	obj, ok := v.(map[string]any)
+	if !ok {
+		return fmt.Errorf("embed must be a JSON object")
+	}
+	for key, value := range obj {
+		switch key {
+		case "title", "description", "url", "timestamp", "color":
+		case "footer":
+			if err := walkObject(value, "footer", "text", "icon_url"); err != nil {
+				return err
+			}
+		case "author":
+			if err := walkObject(value, "author", "name", "url", "icon_url"); err != nil {
+				return err
+			}
+		case "image", "thumbnail":
+			if err := walkObject(value, key, "url"); err != nil {
+				return err
+			}
+		case "fields":
+			if err := walkArray(value, "fields", func(item any) error {
+				return walkObject(item, "field", "name", "value", "inline")
+			}); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("unknown field %q", key)
+		}
+	}
+	return nil
+}
+
+func walkAllowedMentions(v any) error {
+	if v == nil {
+		return nil
+	}
+	return walkObject(v, "allowed_mentions", "parse", "roles", "users", "replied_user")
+}
+
+func walkArray(v any, name string, item func(any) error) error {
+	if v == nil {
+		return nil
+	}
+	arr, ok := v.([]any)
+	if !ok {
+		return fmt.Errorf("%s must be an array", name)
+	}
+	for _, el := range arr {
+		if err := item(el); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func walkObject(v any, name string, keys ...string) error {
+	if v == nil {
+		return nil
+	}
+	obj, ok := v.(map[string]any)
+	if !ok {
+		return fmt.Errorf("%s must be a JSON object", name)
+	}
+	allowed := make(map[string]struct{}, len(keys))
+	for _, key := range keys {
+		allowed[key] = struct{}{}
+	}
+	for key := range obj {
+		if _, ok := allowed[key]; !ok {
+			return fmt.Errorf("unknown field %q", key)
+		}
+	}
+	return nil
 }
 
 func isHTTPURL(raw string) bool {

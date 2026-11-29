@@ -13,18 +13,18 @@ import (
 
 func TestSendSuccess(t *testing.T) {
 	const token = "superSecretToken_1"
-	body := []byte("{\"content\":\"hi\",\"allowed_mentions\":{\"parse\":[]}}\n")
 	var gotBody []byte
-	var gotQuery string
-	var gotType, gotUA string
+	var gotQuery, gotType string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotQuery = r.URL.RawQuery
 		gotType = r.Header.Get("Content-Type")
-		gotUA = r.Header.Get("User-Agent")
 		b, _ := io.ReadAll(r.Body)
 		gotBody = b
 		if r.Method != http.MethodPost {
 			t.Errorf("method %s", r.Method)
+		}
+		if !strings.Contains(r.URL.Path, "/webhooks/99/"+token) {
+			t.Errorf("path %s", r.URL.Path)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
@@ -32,17 +32,16 @@ func TestSendSuccess(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	var slept []time.Duration
-	sender := testSender(srv, &slept)
-	res, err := sender.Send(context.Background(), srv.URL+"/api/webhooks/99/"+token+"?thread_id=55", body)
+	msg := mustParse(t, `{"content":"hi"}`)
+	if err := Prepare(msg); err != nil {
+		t.Fatal(err)
+	}
+	id, err := testSender(srv).Send(context.Background(), "https://discord.com/api/webhooks/99/"+token+"?thread_id=55", *msg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.ID != "123456789012345678" || res.ChannelID != "42" {
-		t.Fatalf("%+v", res)
-	}
-	if gotQuery != "thread_id=55&wait=true" && gotQuery != "wait=true&thread_id=55" {
-		t.Fatalf("query %q", gotQuery)
+	if id != "123456789012345678" {
+		t.Fatalf("id %s", id)
 	}
 	if !strings.Contains(gotQuery, "wait=true") || !strings.Contains(gotQuery, "thread_id=55") {
 		t.Fatalf("query %q", gotQuery)
@@ -50,28 +49,11 @@ func TestSendSuccess(t *testing.T) {
 	if gotType != "application/json" {
 		t.Fatalf("content-type %s", gotType)
 	}
-	if gotUA == "" || strings.Contains(gotUA, token) {
-		t.Fatalf("user agent %q", gotUA)
+	if !strings.Contains(string(gotBody), `"content":"hi"`) || !strings.Contains(string(gotBody), `"parse":[]`) {
+		t.Fatalf("body %s", gotBody)
 	}
-	if string(gotBody) != string(body) {
-		t.Fatalf("body %q", gotBody)
-	}
-	if len(slept) != 0 {
-		t.Fatalf("slept %v", slept)
-	}
-}
-
-func TestSendNoContent(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer srv.Close()
-	res, err := testSender(srv, nil).Send(context.Background(), srv.URL+"/hook", []byte(`{}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.ID != "" {
-		t.Fatal(res.ID)
+	if strings.Contains(string(gotBody), token) {
+		t.Fatalf("body contains token: %s", gotBody)
 	}
 }
 
@@ -81,7 +63,6 @@ func TestSend429ThenSuccess(t *testing.T) {
 		n++
 		if n == 1 {
 			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("Retry-After", "9")
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = io.WriteString(w, `{"message":"You are being rate limited.","retry_after":0.25,"global":false}`)
 			return
@@ -91,62 +72,33 @@ func TestSend429ThenSuccess(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	var slept []time.Duration
-	sender := testSender(srv, &slept)
-	res, err := sender.Send(context.Background(), srv.URL+"/hook", []byte(`{"content":"hi"}`))
+	id, err := testSender(srv).Send(context.Background(), discordURL("tok_12345678"), mustContent(t, "hi"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.ID != "7" || n != 2 {
-		t.Fatalf("id %s requests %d", res.ID, n)
-	}
-	if len(slept) != 1 || slept[0] != 250*time.Millisecond {
-		t.Fatalf("slept %v", slept)
+	if id != "7" || n != 2 {
+		t.Fatalf("id %s requests %d", id, n)
 	}
 }
 
-func TestSend429UsesHeaderAndStopsWhenTooLong(t *testing.T) {
-	t.Run("header", func(t *testing.T) {
-		n := 0
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			n++
-			if n == 1 {
-				w.Header().Set("Retry-After", "0.5")
-				w.WriteHeader(http.StatusTooManyRequests)
-				return
-			}
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer srv.Close()
-		var slept []time.Duration
-		if _, err := testSender(srv, &slept).Send(context.Background(), srv.URL, []byte(`{}`)); err != nil {
-			t.Fatal(err)
-		}
-		if len(slept) != 1 || slept[0] != 500*time.Millisecond {
-			t.Fatalf("slept %v", slept)
-		}
-	})
+func TestSend429Exhausted(t *testing.T) {
+	n := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n++
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"message":"You are being rate limited.","retry_after":1,"global":false}`)
+	}))
+	defer srv.Close()
 
-	t.Run("cap", func(t *testing.T) {
-		n := 0
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			n++
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = io.WriteString(w, `{"retry_after":120}`)
-		}))
-		defer srv.Close()
-		var slept []time.Duration
-		sender := testSender(srv, &slept)
-		sender.MaxRetryAfter = 30 * time.Second
-		_, err := sender.Send(context.Background(), srv.URL, []byte(`{}`))
-		if !errors.Is(err, ErrTransport) || !strings.Contains(err.Error(), "exceeds") {
-			t.Fatal(err)
-		}
-		if n != 1 || len(slept) != 0 {
-			t.Fatalf("requests %d slept %v", n, slept)
-		}
-	})
+	sender := testSender(srv)
+	sender.Max429Retries = 3
+	_, err := sender.Send(context.Background(), discordURL("tok_12345678"), mustContent(t, "hi"))
+	if !errors.Is(err, ErrTransport) || !strings.Contains(err.Error(), "429") {
+		t.Fatal(err)
+	}
+	if n != 3 {
+		t.Fatalf("requests %d", n)
+	}
 }
 
 func TestSend4xx(t *testing.T) {
@@ -159,22 +111,16 @@ func TestSend4xx(t *testing.T) {
 		_, _ = io.WriteString(w, `{"message":"bad token `+token+`","code":50035}`)
 	}))
 	defer srv.Close()
-	var slept []time.Duration
-	_, err := testSender(srv, &slept).Send(context.Background(), srv.URL+"/api/webhooks/1/"+token, []byte(`{}`))
-	if !errors.Is(err, ErrRejected) {
+
+	_, err := testSender(srv).Send(context.Background(), discordURL(token), mustContent(t, "hi"))
+	if !errors.Is(err, ErrRejected) || errors.Is(err, ErrTransport) {
 		t.Fatal(err)
 	}
-	if errors.Is(err, ErrTransport) {
-		t.Fatal("4xx classified as transport")
-	}
-	if !strings.Contains(err.Error(), "HTTP 400") || !strings.Contains(err.Error(), "50035") {
+	if !strings.Contains(err.Error(), "50035") || strings.Contains(err.Error(), token) {
 		t.Fatal(err)
 	}
-	if strings.Contains(err.Error(), token) {
-		t.Fatal(err)
-	}
-	if n != 1 || len(slept) != 0 {
-		t.Fatalf("requests %d slept %v", n, slept)
+	if n != 1 {
+		t.Fatalf("requests %d", n)
 	}
 }
 
@@ -192,14 +138,15 @@ func TestSend5xx(t *testing.T) {
 		}))
 		defer srv.Close()
 		var slept []time.Duration
-		sender := testSender(srv, &slept)
+		sender := testSender(srv)
+		sender.Sleep = func(d time.Duration) { slept = append(slept, d) }
 		sender.Backoff = func(retry int) time.Duration { return time.Duration(retry) * time.Millisecond }
-		res, err := sender.Send(context.Background(), srv.URL, []byte(`{}`))
+		id, err := sender.Send(context.Background(), discordURL("tok_12345678"), mustContent(t, "hi"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res.ID != "9" || n != 2 || len(slept) != 1 || slept[0] != time.Millisecond {
-			t.Fatalf("id %s requests %d slept %v", res.ID, n, slept)
+		if id != "9" || n != 2 || len(slept) != 1 || slept[0] != time.Millisecond {
+			t.Fatalf("id %s requests %d slept %v", id, n, slept)
 		}
 	})
 
@@ -211,14 +158,12 @@ func TestSend5xx(t *testing.T) {
 		}))
 		defer srv.Close()
 		var slept []time.Duration
-		sender := testSender(srv, &slept)
+		sender := testSender(srv)
 		sender.Max5xxRetries = 3
+		sender.Sleep = func(d time.Duration) { slept = append(slept, d) }
 		sender.Backoff = func(int) time.Duration { return time.Millisecond }
-		_, err := sender.Send(context.Background(), srv.URL, []byte(`{}`))
-		if !errors.Is(err, ErrTransport) || strings.Contains(err.Error(), "HTTP 400") {
-			t.Fatal(err)
-		}
-		if !strings.Contains(err.Error(), "HTTP 500") {
+		_, err := sender.Send(context.Background(), discordURL("tok_12345678"), mustContent(t, "hi"))
+		if !errors.Is(err, ErrTransport) || !strings.Contains(err.Error(), "500") {
 			t.Fatal(err)
 		}
 		if n != 4 || len(slept) != 3 {
@@ -230,55 +175,43 @@ func TestSend5xx(t *testing.T) {
 func TestSendNetworkErrorRedactsURL(t *testing.T) {
 	const token = "superSecretToken_1"
 	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	raw := srv.URL + "/api/webhooks/123/" + token
+	api := srv.URL
 	srv.Close()
 
 	sender := &Sender{
-		Client:        &http.Client{Timeout: time.Second},
+		APIURL:        api,
+		HTTPClient:    &http.Client{Timeout: time.Second},
 		Sleep:         func(time.Duration) {},
 		Backoff:       func(int) time.Duration { return 0 },
 		Max5xxRetries: 1,
 	}
-	_, err := sender.Send(context.Background(), raw, []byte(`{}`))
+	_, err := sender.Send(context.Background(), discordURL(token), mustContent(t, "hi"))
 	if !errors.Is(err, ErrTransport) {
 		t.Fatal(err)
 	}
-	if strings.Contains(err.Error(), token) || strings.Contains(err.Error(), raw) {
+	if strings.Contains(err.Error(), token) {
 		t.Fatal(err)
 	}
 }
 
-func TestRetryDelayAndBackoff(t *testing.T) {
-	d, err := retryDelay([]byte(`{"retry_after":0.25}`), nil, 30*time.Second)
-	if err != nil || d != 250*time.Millisecond {
-		t.Fatalf("%v %v", d, err)
-	}
-	header := make(http.Header)
-	header.Set("Retry-After", "5")
-	d, err = retryDelay([]byte(`{"retry_after":0.25}`), header, 30*time.Second)
-	if err != nil || d != 250*time.Millisecond {
-		t.Fatalf("body should win: %v %v", d, err)
-	}
-	d, err = retryDelay([]byte(`{"retry_after":0}`), nil, 30*time.Second)
-	if err != nil || d != 250*time.Millisecond {
-		t.Fatalf("zero: %v %v", d, err)
-	}
-	if _, err := retryDelay([]byte(`{"retry_after":31}`), nil, 30*time.Second); err == nil {
-		t.Fatal("expected cap error")
-	}
-	if defaultBackoff(1) != 200*time.Millisecond || defaultBackoff(2) != 400*time.Millisecond || defaultBackoff(3) != 800*time.Millisecond {
-		t.Fatalf("%v %v %v", defaultBackoff(1), defaultBackoff(2), defaultBackoff(3))
+func testSender(srv *httptest.Server) *Sender {
+	return &Sender{
+		APIURL:     srv.URL,
+		HTTPClient: srv.Client(),
+		Sleep:      func(time.Duration) {},
+		Backoff:    func(int) time.Duration { return 0 },
 	}
 }
 
-func testSender(srv *httptest.Server, slept *[]time.Duration) *Sender {
-	return &Sender{
-		Client: srv.Client(),
-		Sleep: func(d time.Duration) {
-			if slept != nil {
-				*slept = append(*slept, d)
-			}
-		},
-		Backoff: func(int) time.Duration { return 0 },
+func discordURL(token string) string {
+	return "https://discord.com/api/webhooks/99/" + token
+}
+
+func mustContent(t *testing.T, content string) Message {
+	t.Helper()
+	msg := mustParse(t, `{"content":"`+content+`"}`)
+	if err := Prepare(msg); err != nil {
+		t.Fatal(err)
 	}
+	return *msg
 }

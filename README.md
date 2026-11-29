@@ -6,7 +6,7 @@ Call this binary from a scheduled routine instead of hand-building the HTTP requ
 
 ## Build
 
-Go 1.27.4. Standard library only.
+Go 1.27.4. The Discord payload types and HTTP client come from [disgo](https://github.com/disgoorg/disgo) v0.20.0. See [Library](#library).
 
 ```bash
 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o discord-post ./cmd/discord-post
@@ -56,7 +56,7 @@ discord-post --dry-run --file message.json
 }
 ```
 
-If `allowed_mentions` is omitted, the payload is sent as `{"parse":[]}`. Nothing is pinged unless the message explicitly allows it. Webhooks otherwise parse user mentions by default; this tool does not.
+If `allowed_mentions` is omitted, it is sent as `{"parse":[],"roles":[],"users":[],"replied_user":false}`. `parse` is empty, so nothing is pinged unless the message explicitly allows it. Webhooks otherwise parse user mentions by default; this tool does not. The extra keys are disgo's struct, which always encodes them.
 
 To notify one role and nobody else:
 
@@ -84,13 +84,30 @@ Counts are Unicode code points, not bytes, so Japanese text is one character per
 
 ## Sending
 
-The POST uses `?wait=true`, so success means Discord accepted the message. Each attempt times out after 30 seconds. Redirects are not followed.
+disgo posts the message with `?wait=true`, so success means Discord accepted it. Each request times out after 30 seconds. Redirects are not followed.
 
-HTTP 429 waits for `retry_after` (seconds, from the JSON body, otherwise `Retry-After` or `X-RateLimit-Reset-After`). It retries at most 3 times and stops if the delay is over 30 seconds. A `retry_after` of 0 waits 250ms. HTTP 5xx and network errors retry 3 times, waiting 200ms, then 400ms, then 800ms. Other 4xx responses are not retried.
+HTTP 429 is retried by disgo, at most 3 attempts, using Discord's rate-limit headers (`Retry-After` is read as whole seconds). HTTP 5xx and network errors are not retried by disgo; this tool retries them 3 times, waiting 200ms, then 400ms, then 800ms. Other 4xx responses are not retried.
 
 A timeout can happen after Discord has already stored the message. A later retry can post a duplicate.
 
 On success the process prints `posted <message id>`.
+
+## Library
+
+Execute Webhook types and the HTTP call go through disgo's webhook client (`discord.WebhookMessageCreate`, `webhook.New`). This tool still checks limits before that call, forces `allowed_mentions.parse` to `[]` when the field is omitted, reads the URL only from the environment, redacts it, and implements `--dry-run` and the exit codes.
+
+Checked on 2026-11-29:
+
+| Package | Stars | License | Open issues | Last commit | Last release |
+| --- | ---: | --- | ---: | --- | --- |
+| [disgoorg/disgo](https://github.com/disgoorg/disgo) | 633 | Apache-2.0 | 19 | 2026-11-24 | v0.20.0 on 2026-11-06 |
+| [bwmarrin/discordgo](https://github.com/bwmarrin/discordgo) | 5997 | BSD-3-Clause | 234 | 2026-02-14 | v0.29.0 on 2025-05-24 |
+| [gtuk/discordwebhook](https://github.com/gtuk/discordwebhook) | 47 | none | 5 | 2023-06-08 | v1.2.0 on 2023-11-08 |
+| [typical-developers/discord-webhooks-go](https://github.com/typical-developers/discord-webhooks-go) | 4 | GPL-3.0 | 0 | — | — |
+
+disgo is the one that is both current and a fit: a dedicated webhook client, embeds, `allowed_mentions` (including a default), and a rate limiter. The maintainers shipped v0.20.0 this month and were still committing on 24 November. Nineteen open issues is a manageable queue.
+
+discordgo is the popular full client and its license is fine, but v0.29.0 is from May 2025 and the last commit is February 2026, with 234 open issues. It also pulls in gateway and voice code this tool does not need. gtuk/discordwebhook has no license and has not been updated since 2023. discord-webhooks-go is GPL-3.0 and has 4 stars.
 
 ## Exit codes
 
